@@ -11,10 +11,11 @@ class AmigoStatic(Analysis):
         model: am.Model,
         obj_name: str,
         data_names: list[str],
-        output_name: str = "state",
+        output_names: dict[str],
         is_linear: bool = True,
         sub_analyses: list = [],
         ustab: float = 1e-2,
+        solver_type: am.SolverType = am.SolverType.CHOLESKY,
         **kwargs,
     ):
         self.default_parameters = {}
@@ -25,7 +26,7 @@ class AmigoStatic(Analysis):
         # Store the model and output names
         self.model = model
         self.data_names = data_names
-        self.output_name = output_name
+        self.output_names = output_names
         self.is_linear = is_linear
 
         # Create the model
@@ -45,7 +46,7 @@ class AmigoStatic(Analysis):
             )
 
         # Set up the LDL solver
-        self.ldl = am.SparseLDL(self.mat, solver_type=am.SolverType.LDL, ustab=ustab)
+        self.ldl = am.SparseLDL(self.mat, solver_type=solver_type, ustab=ustab)
 
         # Create the matrix to store dr/dx
         problem = self.model.get_problem()
@@ -75,22 +76,25 @@ class AmigoStatic(Analysis):
         self.state[:] = -self.residual[:]
         self.ldl.solve(self.state.get_vector())
 
-        self.outputs = {
-            self.output_name: State(
-                value=self.state[:], desc="state output", source=self
+        self.outputs = {}
+        for amigo_name in self.output_names:
+            name = self.output_names[amigo_name]
+            self.outputs[name] = State(
+                value=self.state[amigo_name], desc=f"output {name}", source=self
             )
-        }
 
         return
 
     def _analyze_adjoint(self):
         # Compute dr/dx
         problem = self.model.get_problem()
-        problem.gradient_jacobian_wrt_data(self.state, self.grad_wrt_data)
+        problem.gradient_jacobian_wrt_data(self.state.get_vector(), self.grad_wrt_data)
         grad_wrt_data = am.tocsr(self.grad_wrt_data)
 
         # Compute the right-hand-side of the adjoint equation
-        self.residual[:] = -self.outputs[self.output_name].deriv
+        for amigo_name in self.output_names:
+            name = self.output_names[amigo_name]
+            self.residual[amigo_name] = -self.outputs[name].deriv
 
         # Store the adjoint variables in psi = self.residual
         self.ldl.solve(self.residual.get_vector())
@@ -109,6 +113,7 @@ class AmigoOutput(Analysis):
         model: am.Model,
         obj_name: str,
         data_names: list[str],
+        input_names: list[str],
         output_names: list[str],
         sub_analyses: list = [],
         **kwargs,
@@ -121,17 +126,20 @@ class AmigoOutput(Analysis):
         # Store the model and output names
         self.model = model
         self.data_names = data_names
+        self.input_names = input_names
         self.output_names = output_names
 
         self.state = self.model.create_vector()
         self.output_vec = self.model.create_output_vector()
+        self.state_deriv = self.model.create_vector()
         self.data_deriv = self.model.create_data_vector()
 
         # Set the state variable as the input
         self.variables = {}
-        self.variables["state"] = State(
-            value=self.state[:], desc="state variables", source=self
-        )
+        for name in self.input_names:
+            self.variables[name] = State(
+                value=self.state[name], desc="state variables", source=self
+            )
 
         data = self.model.get_data_vector()
         for name in self.data_names:
@@ -152,7 +160,8 @@ class AmigoOutput(Analysis):
         for name in self.data_names:
             data[name] = self.variables[name].value
 
-        self.state[:] = self.variables["state"].value
+        for name in self.input_names:
+            self.state[name] = self.variables[name].value
 
         self.model.compute_output(self.state, self.output_vec)
 
@@ -167,19 +176,21 @@ class AmigoOutput(Analysis):
     def _analyze_adjoint(self):
         # Compute df/dx and df/du
         problem = self.model.get_problem()
-        problem.output_jacobian_wrt_input(self.state, self.out_wrt_input)
+        problem.output_jacobian_wrt_input(self.state.get_vector(), self.out_wrt_input)
         out_wrt_input = am.tocsr(self.out_wrt_input)
 
-        problem.output_jacobian_wrt_data(self.state, self.out_wrt_data)
+        problem.output_jacobian_wrt_data(self.state.get_vector(), self.out_wrt_data)
         out_wrt_data = am.tocsr(self.out_wrt_data)
 
-        self.output_deriv[:] = 0.0
+        self.output_vec[:] = 0.0
         for name in self.output_names:
-            self.output_deriv[name] = self.outputs[name].deriv
+            self.output_vec[name] = self.outputs[name].deriv
 
-        self.variables["state"].deriv += out_wrt_input.T @ self.output_deriv[:]
+        self.state_deriv[:] = out_wrt_input.T @ self.output_vec[:]
+        for name in self.input_names:
+            self.variables[name].deriv += self.state_deriv[name]
 
-        self.data_deriv[:] = out_wrt_data.T @ self.output_deriv[:]
+        self.data_deriv[:] = out_wrt_data.T @ self.output_vec[:]
         for name in self.data_names:
             self.variables[name].deriv += self.data_deriv[name]
 
