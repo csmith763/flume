@@ -1,5 +1,7 @@
 import numpy as np
 import amigo as am
+from eigd import IRAM, BasicLanczos, make_operator
+
 from flume.base_classes.analysis import Analysis
 from flume.base_classes.state import State
 
@@ -34,6 +36,9 @@ class AmigoStatic(Analysis):
         self.residual = self.model.create_vector()
         self.deriv = self.model.create_data_vector()
 
+        if not self.is_linear:
+            self.update = self.model.create_vector()
+
         # Create the Jacobian matrix
         self.mat = self.model.create_matrix()
 
@@ -62,19 +67,46 @@ class AmigoStatic(Analysis):
         for name in self.data_names:
             data[name] = self.variables[name].value
 
-        # Evaluate the residual and the Jacobian
-        self.state[:] = 0.0
-        self.model.eval_gradient(self.state, self.residual)
-        self.model.eval_hessian(self.state, self.mat)
+        if self.is_linear:
+            # Evaluate the residual and the Jacobian
+            self.state[:] = 0.0
+            self.model.eval_gradient(self.state, self.residual)
+            self.model.eval_hessian(self.state, self.mat)
 
-        # Factor the matrix
-        flag = self.ldl.factor()
-        if flag != 0:
-            raise RuntimeError("Factorization failure")
+            # Factor the matrix
+            flag = self.ldl.factor()
+            if flag != 0:
+                raise RuntimeError("Factorization failure")
 
-        # Solve the governing equations
-        self.state[:] = -self.residual[:]
-        self.ldl.solve(self.state.get_vector())
+            # Solve the governing equations
+            self.state[:] = -self.residual[:]
+            self.ldl.solve(self.state.get_vector())
+        else:
+            # Zero the state
+            max_newton_iterations = 20
+            tolerance = 1e-10
+
+            self.state[:] = 0.0
+            for i in range(max_newton_iterations):
+                self.model.eval_gradient(self.state, self.residual)
+                self.model.eval_hessian(self.state, self.mat)
+
+                # Always factor the matrix so that the factorization can
+                # be reused at the final, converged state
+                flag = self.ldl.factor()
+                if flag != 0:
+                    raise RuntimeError("Factorization failure")
+
+                norm = np.linalg.norm(self.residual[:])
+                if norm < tolerance:
+                    break
+
+                # Solve for the update
+                self.update[:] = -self.residual[:]
+                self.ldl.solve(self.update.get_vector())
+
+                # Apply the update
+                self.state[:] += self.update[:]
 
         self.outputs = {}
         for amigo_name in self.output_names:
@@ -195,3 +227,119 @@ class AmigoOutput(Analysis):
             self.variables[name].deriv += self.data_deriv[name]
 
         pass
+
+
+class AmigoEigenvalue(Analysis):
+    def __init__(
+        self,
+        mass_model: am.Model,
+        stiff_model: am.Model,
+        obj_name: str,
+        data_names: list[str],
+        output_names: dict[str],
+        sub_analyses: list = [],
+        **kwargs,
+    ):
+        self.default_parameters = {"N": 10, "eig_atol": 1e-10, "sigma": 0.0}
+
+        # Perform the base class object initialization
+        super().__init__(obj_name=obj_name, sub_analyses=sub_analyses, **kwargs)
+
+        # Store the model and output names
+        self.mass_model = mass_model
+        self.stiff_model = stiff_model
+        self.data_names = data_names
+        self.output_names = output_names
+
+        # Create the Jacobian matrix
+        self.mass_state = self.mass_model.create_vector()
+        self.mass_mat = self.mass_model.create_matrix()
+
+        self.stiff_state = self.stiff_model.create_vector()
+        self.stiff_mat = self.stiff_model.create_matrix()
+
+        # Find the indices corresponding to fixed variables
+        self.mass_state[:] = 1.0
+        self.mass_model.zero_fixed_entries(self.mass_state)
+        self.free_indices = np.where(self.mass_state[:] == 1.0)[0]
+
+        # Reset the mass state to zero
+        self.mass_state[:] = 0.0
+
+        # Set the flume variables
+        self.variables = {}
+        data = self.model.get_data_vector()
+        for name in self.data_names:
+            self.variables[name] = State(
+                value=data[name], desc="design variables", source=self
+            )
+
+        # Create the matrix to store dK/dx and dM/dx
+        problem = self.mass_model.get_problem()
+        self.mass_wrt_data = problem.create_gradient_jacobian_wrt_data()
+
+        problem = self.stiff_model.get_problem()
+        self.stiff_wrt_data = problem.create_gradient_jacobian_wrt_data()
+
+        self.lam = None
+        self.Q = None
+
+        return
+
+    def _analyze(self):
+        data = self.model.get_data_vector()
+        for name in self.data_names:
+            data[name] = self.variables[name].value
+
+        # Evaluate the mass and stiffness matrices
+        self.mass_model.eval_hessian(self.mass_state, self.mass_mat)
+        self.stiff_model.eval_hessian(self.stiff_state, self.stiff_mat)
+
+        # Convert the matrices
+        self.M = am.tocsr(self.mass_mat)[self.free_indices, :][:, self.free_indices]
+        self.K = am.tocsr(self.stiff_mat)[self.free_indices, :][:, self.free_indices]
+
+        sigma = self.parameters["sigma"]
+        self.factor = make_operator(self.K - sigma * self.M)
+
+        N = self.parameters["N"]
+        if self.m is None:
+            self.m = max(2 * N + 1, 60)
+        self.eig_solver = IRAM(N=N, m=self.m, eig_atol=self.parameters["eig_atol"])
+
+        lam, Q = self.eig_solver.solve(
+            self.K, self.M, self.factor, self.parameters["sigma"]
+        )
+
+        # Ensure that the eigenvectors have consistent signs
+        if self.Q is not None:
+            for i in range(self.parameters["N"]):
+                if np.dot(Q[:, i], self.Q[:, i]) < 0.0:
+                    Q[:, i] *= -1.0
+
+        # Store the eigenvectors as an attribute if they are not already stored
+        self.Q = Q
+
+        # Store the eigenvalues
+        self.lam = lam
+
+        # Store the outputs in the dictionary
+        self.outputs = {}
+
+        self.outputs["lam"] = State(
+            value=lam,
+            desc="Array of the eigenvalues for the topology object",
+            source=self,
+        )
+
+        for amigo_name in self.output_names:
+            name = self.output_names[amigo_name]
+
+            value = np.zeros(self.stiff_state[amigo_name].shape + (N,))
+            for k in range(N):
+                self.stiff_state[self.free_indices] = self.Q[:, k]
+                value[:, k] = self.stiff_state[amigo_name]
+
+            self.outputs[name] = State(value=value, desc=f"output {name}", source=self)
+
+        return
