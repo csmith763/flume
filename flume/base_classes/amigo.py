@@ -406,15 +406,23 @@ class AmigoEigenvalue(Analysis):
     def _analyze_adjoint(self):
         N = self.parameters["N"]
         self.Qb = np.zeros(self.Q.shape)
-        for amigo_name in self.output_names:
-            name = self.output_names[amigo_name]
 
-            valueb = self.outputs[name].deriv
-            for k in range(N):
+        for k in range(N):
+            self.a_state[:] = 0.0
+            for amigo_name in self.output_names:
+                name = self.output_names[amigo_name]
+
+                valueb = self.outputs[name].deriv
+
                 self.a_state[amigo_name] = valueb[:, k]
-                self.Qb[:, k] += self.a_state[self.free_indices]
 
-        psi, adj_corr_data = self.eig_solver.solve_adjoint(self.Qb)
+            self.Qb[:, k] = self.a_state[self.free_indices]
+
+        if np.linalg.norm(self.Qb) != 0.0:
+            psi, adj_corr_data = self.eig_solver.solve_adjoint(self.Qb)
+        else:
+            psi = np.zeros_like(self.Q)
+            adj_corr_data = {}
 
         # Get the mode
         mode = self.parameters["mode"]

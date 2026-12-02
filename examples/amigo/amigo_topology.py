@@ -3,6 +3,44 @@ from amigo.fem import Problem, Mesh, basis
 import amigo as am
 
 
+def heaviside_projection(rho, beta, eta, tanh=am.tanh):
+    """
+    Smooth Heaviside (tanh) projection of the filtered density.
+
+        rho_bar = (tanh(beta*eta) + tanh(beta*(rho - eta)))
+                  / (tanh(beta*eta) + tanh(beta*(1 - eta)))
+
+    Works on Amigo expressions (default, tanh=am.tanh) and on numpy arrays
+    (pass tanh=np.tanh), e.g. for post-processing/plotting.
+    """
+    num = tanh(beta * eta) + tanh(beta * (rho - eta))
+    den = tanh(beta * eta) + tanh(beta * (1.0 - eta))
+    return num / den
+
+
+def _density_data_space(project: bool):
+    """Data space with the density and, optionally, the projection constants."""
+    spaces = {"data": {"rho": "H1"}}
+    if project:
+        spaces["proj"] = {("beta", "eta"): "const"}
+    return basis.SolutionSpace(spaces)
+
+
+def _physical_density(data, project: bool):
+    """Return the (optionally projected) density used in the physics."""
+    rho = data["rho"].value
+    if project:
+        rho = heaviside_projection(rho, data["beta"].value, data["eta"].value)
+    return rho
+
+
+def set_projection(model, beta: float, eta: float | None = None):
+    """Update the projection parameters of an already-initialized model."""
+    model.set_data("proj.beta", beta)
+    if eta is not None:
+        model.set_data("proj.eta", eta)
+
+
 def create_filter(mesh: Mesh, targets: list[str], build: bool = True, R: float = 0.01):
     # Initialize the filter spaces
     soln_space = basis.SolutionSpace({"soln": {"rho": "H1"}})
@@ -117,16 +155,19 @@ def create_plane_stress(
     bc_lines: list[str],
     traction_lines: list[str],
     build: bool = True,
+    project: bool = False,
+    beta: float = 1.0,
+    eta: float = 0.5,
 ):
     # Initialize the filter spaces
     soln_space = basis.SolutionSpace({"soln": {("u", "v"): "H1"}})
     geo_space = basis.SolutionSpace({"geo": {("x", "y"): "H1"}})
-    data_space = basis.SolutionSpace({"data": {"rho": "H1"}})
+    data_space = _density_data_space(project)
 
     def plane_stress_potential(soln, data=None, geo=None):
         """Strain energy density (integrand of TPE equation)"""
 
-        rho = data["rho"].value
+        rho = _physical_density(data, project)
 
         # Displacement gradients in physical space
         ux, uy = soln["u"].grad
@@ -137,10 +178,10 @@ def create_plane_stress(
         eyy = vy
         exy = uy + vx
 
-        penalty = rho**3
+        penalty = rho**3 + 1e-6
 
         # Material properties (hardcoded or pull from data)
-        E = 70e3 * penalty + 1e-3
+        E = 70e3 * penalty  # + 1e-3
         nu = 0.3
         c = E / (1.0 - nu**2)  # poisson's ratio
 
@@ -165,7 +206,7 @@ def create_plane_stress(
 
     def plane_stress_output(soln, data=None, geo=None):
         outputs = {}
-        outputs["volume"] = data["rho"].value
+        outputs["volume"] = _physical_density(data, project)
         outputs["strain_energy"] = plane_stress_potential(soln, data=data, geo=geo)
         return outputs
 
@@ -191,6 +232,10 @@ def create_plane_stress(
     # Create the filter model
     model = problem.create_model("plane_stress")
 
+    if project:
+        model.set_data("proj.beta", beta)
+        model.set_data("proj.eta", eta)
+
     output_names = ["strain_energy", "volume"]
     output_map = {
         "all": {
@@ -215,19 +260,22 @@ def create_plane_stress_mass(
     targets: list[str],
     bc_lines: list[str],
     build: bool = True,
+    project: bool = False,
+    beta: float = 1.0,
+    eta: float = 0.5,
 ):
     # Initialize the filter spaces
     soln_space = basis.SolutionSpace({"soln": {("u", "v"): "H1"}})
     geo_space = basis.SolutionSpace({"geo": {("x", "y"): "H1"}})
-    data_space = basis.SolutionSpace({"data": {"rho": "H1"}})
+    data_space = _density_data_space(project)
 
     def plane_stress_potential(soln, data=None, geo=None):
-        """Strain energy density (integrand of TPE equation)"""
+        """Kinetic energy density (integrand of the mass matrix)"""
 
-        rho = data["rho"].value
+        rho = _physical_density(data, project)
         u, v = soln["u"].value, soln["v"].value
 
-        return 0.5 * rho * (u**2 + v**2)
+        return 0.5 * (rho + 1e-9) * (u**2 + v**2)
 
     integrand_map = {
         "all": {"target": targets, "integrand": plane_stress_potential},
@@ -249,6 +297,10 @@ def create_plane_stress_mass(
 
     # Create the filter model
     model = problem.create_model("plane_stress_mass")
+
+    if project:
+        model.set_data("proj.beta", beta)
+        model.set_data("proj.eta", eta)
 
     # Build the model
     if build:
