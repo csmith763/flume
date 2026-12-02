@@ -232,75 +232,96 @@ class AmigoOutput(Analysis):
 class AmigoEigenvalue(Analysis):
     def __init__(
         self,
-        mass_model: am.Model,
-        stiff_model: am.Model,
+        a_model: am.Model,
+        b_model: am.Model,
         obj_name: str,
         data_names: list[str],
         output_names: dict[str],
         sub_analyses: list = [],
         **kwargs,
     ):
-        self.default_parameters = {"N": 10, "eig_atol": 1e-10, "sigma": 0.0}
+        self.default_parameters = {
+            "N": 10,
+            "eig_atol": 1e-10,
+            "sigma": 0.0,
+            "mode": "normal",
+        }
 
         # Perform the base class object initialization
         super().__init__(obj_name=obj_name, sub_analyses=sub_analyses, **kwargs)
 
-        # Store the model and output names
-        self.mass_model = mass_model
-        self.stiff_model = stiff_model
+        # Store the models and output names
+        self.a_model = a_model
+        self.b_model = b_model
         self.data_names = data_names
         self.output_names = output_names
 
-        # Create the Jacobian matrix
-        self.mass_state = self.mass_model.create_vector()
-        self.mass_mat = self.mass_model.create_matrix()
+        # Create the matrices
+        self.a_state = self.a_model.create_vector()
+        self.a_state_temp = self.a_model.create_vector()
+        self.a_data_vec = self.a_model.create_data_vector()
+        self.a_mat = self.a_model.create_matrix()
 
-        self.stiff_state = self.stiff_model.create_vector()
-        self.stiff_mat = self.stiff_model.create_matrix()
+        self.b_state = self.b_model.create_vector()
+        self.b_state_temp = self.b_model.create_vector()
+        self.b_data_vec = self.b_model.create_data_vector()
+        self.b_mat = self.b_model.create_matrix()
 
         # Find the indices corresponding to fixed variables
-        self.mass_state[:] = 1.0
-        self.mass_model.zero_fixed_entries(self.mass_state)
-        self.free_indices = np.where(self.mass_state[:] == 1.0)[0]
+        self.a_state[:] = 1.0
+        self.a_model.zero_fixed_entries(self.a_state)
+        self.free_indices = np.where(self.a_state[:] == 1.0)[0]
 
-        # Reset the mass state to zero
-        self.mass_state[:] = 0.0
+        # Reset the state to zero
+        self.a_state[:] = 0.0
 
         # Set the flume variables
         self.variables = {}
-        data = self.model.get_data_vector()
+        data = self.a_model.get_data_vector()
         for name in self.data_names:
             self.variables[name] = State(
                 value=data[name], desc="design variables", source=self
             )
 
-        # Create the matrix to store dK/dx and dM/dx
-        problem = self.mass_model.get_problem()
-        self.mass_wrt_data = problem.create_gradient_jacobian_wrt_data()
-
-        problem = self.stiff_model.get_problem()
-        self.stiff_wrt_data = problem.create_gradient_jacobian_wrt_data()
-
+        self.m = None
         self.lam = None
         self.Q = None
+        self.eig_solver = None
+        self.lamb = None
+        self.Qb = None
 
         return
 
     def _analyze(self):
-        data = self.model.get_data_vector()
+        # Set the values into the A model
+        a_data = self.a_model.get_data_vector()
         for name in self.data_names:
-            data[name] = self.variables[name].value
+            a_data[name] = self.variables[name].value
+
+        # Set the values into the B model
+        b_data = self.b_model.get_data_vector()
+        for name in self.data_names:
+            b_data[name] = self.variables[name].value
 
         # Evaluate the mass and stiffness matrices
-        self.mass_model.eval_hessian(self.mass_state, self.mass_mat)
-        self.stiff_model.eval_hessian(self.stiff_state, self.stiff_mat)
+        self.a_state[:] = 0.0
+        self.b_state[:] = 0.0
+        self.a_model.eval_hessian(self.a_state, self.a_mat)
+        self.b_model.eval_hessian(self.b_state, self.b_mat)
 
         # Convert the matrices
-        self.M = am.tocsr(self.mass_mat)[self.free_indices, :][:, self.free_indices]
-        self.K = am.tocsr(self.stiff_mat)[self.free_indices, :][:, self.free_indices]
+        self.A = am.tocsr(self.a_mat)[self.free_indices, :][:, self.free_indices]
+        self.B = am.tocsr(self.b_mat)[self.free_indices, :][:, self.free_indices]
 
         sigma = self.parameters["sigma"]
-        self.factor = make_operator(self.K - sigma * self.M)
+        mode = self.parameters["mode"]
+
+        if mode == "normal":
+            self.factor = make_operator(self.A - sigma * self.B)
+        elif mode == "buckling":
+            self.factor = make_operator(self.B + sigma * self.A)
+        else:
+            raise ValueError(f"Unrecognized mode {mode}")
 
         N = self.parameters["N"]
         if self.m is None:
@@ -308,7 +329,7 @@ class AmigoEigenvalue(Analysis):
         self.eig_solver = IRAM(N=N, m=self.m, eig_atol=self.parameters["eig_atol"])
 
         lam, Q = self.eig_solver.solve(
-            self.K, self.M, self.factor, self.parameters["sigma"]
+            self.A, self.B, self.factor, self.parameters["sigma"]
         )
 
         # Ensure that the eigenvectors have consistent signs
@@ -335,11 +356,115 @@ class AmigoEigenvalue(Analysis):
         for amigo_name in self.output_names:
             name = self.output_names[amigo_name]
 
-            value = np.zeros(self.stiff_state[amigo_name].shape + (N,))
+            value = np.zeros(self.a_state[amigo_name].shape + (N,))
             for k in range(N):
-                self.stiff_state[self.free_indices] = self.Q[:, k]
-                value[:, k] = self.stiff_state[amigo_name]
+                self.a_state[self.free_indices] = self.Q[:, k]
+                value[:, k] = self.a_state[amigo_name]
 
             self.outputs[name] = State(value=value, desc=f"output {name}", source=self)
+
+        return
+
+    def _add_a_model_deriv(self, alpha, w, v):
+        self.a_state[:] = 0.0
+        self.a_state_temp[:] = 0.0
+        self.a_state[self.free_indices] = w
+        self.a_state_temp[self.free_indices] = v
+
+        problem = self.a_model.get_problem()
+
+        problem.gradient_jacobian_tproduct_wrt_data(
+            self.a_state.get_vector(),
+            self.a_state_temp.get_vector(),
+            self.a_data_vec.get_vector(),
+        )
+
+        for name in self.data_names:
+            self.variables[name].deriv += alpha * self.a_data_vec[name]
+
+        return
+
+    def _add_b_model_deriv(self, alpha, w, v):
+        self.b_state[:] = 0.0
+        self.b_state_temp[:] = 0.0
+        self.b_state[self.free_indices] = w
+        self.b_state_temp[self.free_indices] = v
+
+        problem = self.b_model.get_problem()
+
+        problem.gradient_jacobian_tproduct_wrt_data(
+            self.b_state.get_vector(),
+            self.b_state_temp.get_vector(),
+            self.b_data_vec.get_vector(),
+        )
+
+        for name in self.data_names:
+            self.variables[name].deriv += alpha * self.b_data_vec[name]
+
+        return
+
+    def _analyze_adjoint(self):
+        N = self.parameters["N"]
+        self.Qb = np.zeros(self.Q.shape)
+        for amigo_name in self.output_names:
+            name = self.output_names[amigo_name]
+
+            valueb = self.outputs[name].deriv
+            for k in range(N):
+                self.a_state[amigo_name] = valueb[:, k]
+                self.Qb[:, k] += self.a_state[self.free_indices]
+
+        psi, adj_corr_data = self.eig_solver.solve_adjoint(self.Qb)
+
+        # Get the mode
+        mode = self.parameters["mode"]
+
+        # Compute the total derivative
+        self.lamb = self.outputs["lam"].deriv
+
+        if mode == "normal":
+            for i in range(N):
+                # Add the derivative contributions from the stiffness matrix
+                w = self.lamb[i] * self.Q[:, i] + psi[:, i]
+                if i in adj_corr_data:
+                    for j, xi, eta in adj_corr_data[i]:
+                        w += xi * self.Q[:, j]
+
+                # dfdx += dAdx(w, Phi[:, i])
+                self._add_a_model_deriv(1.0, w, self.Q[:, i])
+
+                # Compute beta
+                beta = 0.5 * self.Q[:, i].dot(self.Qb[:, i])
+
+                # Add the derivative contributions from the mass matrix
+                w = (beta + self.lam[i] * self.lamb[i]) * self.Q[:, i]
+                w += self.lam[i] * psi[:, i]
+                if i in adj_corr_data:
+                    for j, xi, eta in adj_corr_data[i]:
+                        w += eta * self.Q[:, j]
+
+                # dfdx -= dBdx(w, Phi[:, i])
+                self._add_b_model_deriv(-1.0, w, self.Q[:, i])
+        elif mode == "buckling":
+            for i in range(N):
+                # Add the derivative contributions from the mass matrix
+                w = self.lam[i] * (self.lamb[i] * self.Q[:, i] + psi[:, i])
+                if i in adj_corr_data:
+                    for j, xi, eta in adj_corr_data[i]:
+                        w += eta * self.Q[:, j]
+
+                # dfdx += dAdx(w, Phi[:, i])
+                self._add_a_model_deriv(1.0, w, self.Q[:, i])
+
+                # Compute beta
+                beta = 0.5 * self.Q[:, i].dot(self.Qb[:, i])
+
+                w = (self.lamb[i] - beta) * self.Q[:, i] + psi[:, i]
+                if i in adj_corr_data:
+                    for j, xi, eta in adj_corr_data[i]:
+                        w += xi * self.Q[:, j]
+
+                # dfdx += dBdx(w, Phi[:, i])
+                self._add_b_model_deriv(1.0, w, self.Q[:, i])
 
         return

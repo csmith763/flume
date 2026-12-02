@@ -24,7 +24,7 @@ filter_amigo_model, filter_problem = create_filter(mesh, targets, args.build)
 elasticity_amigo_model, elasticity_problem = create_plane_stress(
     mesh, targets, bc_lines, traction_lines, args.build
 )
-mass_amigo_model, mass_problem = create_plane_stress(
+mass_amigo_model, mass_problem = create_plane_stress_mass(
     mesh, targets, bc_lines, args.build
 )
 
@@ -37,58 +37,50 @@ filter_flume = AmigoStatic(
 vec = filter_amigo_model.create_vector()
 filter_flume.set_var_values({"data.xdv": 0.25 * np.ones(len(vec[:]))})
 
-# elasticity_flume = AmigoStatic(
-#     elasticity_amigo_model,
-#     "elasticity",
-#     data_names=["data.rho"],
-#     output_names={"soln.u": "soln.u", "soln.v": "soln.v"},
-#     sub_analyses=[filter_flume],
-# )
-# output_flume = AmigoOutput(
-#     elasticity_amigo_model,
-#     "output",
-#     data_names=["data.rho"],
-#     input_names=["soln.u", "soln.v"],
-#     output_names=["outputs.volume[0]", "outputs.strain_energy[0]"],
-#     sub_analyses=[elasticity_flume, filter_flume],
-# )
-
-
 eigenvalue = AmigoEigenvalue(
-    mass_amigo_model,
     elasticity_amigo_model,
+    mass_amigo_model,
     "eigenvalue",
     data_names=["data.rho"],
     output_names={"soln.u": "soln.u", "soln.v": "soln.v"},
+    sub_analyses=[filter_flume],
 )
 
+filter_flume.declare_design_vars(["data.xdv"])
 
-system = System("system", top_level_analysis_list=[output_flume])
-system.graph_network("thermal")
+system = System("system", top_level_analysis_list=[eigenvalue])
+system.graph_network("eigenvalue")
 
-objective_name = "output.outputs.strain_energy[0]"
-system.declare_objective(global_obj_name=objective_name, obj_scale=100.0)
 
-volume_name = "output.outputs.volume[0]"
-system.declare_constraints(
-    global_con_name={volume_name: {"direction": "leq", "rhs": 0.25}}
-)
+eigenvalue.test_combined_adjoint(method="fd")
 
-design_name = "filter.data.xdv"
-system.declare_design_vars(global_var_name={design_name: {"lb": 1e-6, "ub": 1.0}})
 
-# Construct the interface
-interface = FlumeParOptInterface(flume_sys=system)
-options = interface.get_paropt_default_options(".")
-options["algorithm"] = "mma"
-options["mma_max_iterations"] = 50
-options["mma_move_limit"] = 1.0
+# system = System("system", top_level_analysis_list=[eigenvalue])
+# system.graph_network("thermal")
 
-# Perform the optimization
-result = interface.optimize_system(options=options)
+# objective_name = "output.outputs.strain_energy[0]"
+# system.declare_objective(global_obj_name=objective_name, obj_scale=100.0)
 
-x_flume = filter_amigo_model.create_vector()
-x_flume["soln.rho"] = filter_flume.outputs["data.rho"].value
+# volume_name = "output.outputs.volume[0]"
+# system.declare_constraints(
+#     global_con_name={volume_name: {"direction": "leq", "rhs": 0.25}}
+# )
 
-grid = build_grid(filter_problem, "rho", x_flume)
-grid.plot(scalars="rho", cmap="coolwarm", show_edges=False)
+# design_name = "filter.data.xdv"
+# system.declare_design_vars(global_var_name={design_name: {"lb": 1e-6, "ub": 1.0}})
+
+# # Construct the interface
+# interface = FlumeParOptInterface(flume_sys=system)
+# options = interface.get_paropt_default_options(".")
+# options["algorithm"] = "mma"
+# options["mma_max_iterations"] = 50
+# options["mma_move_limit"] = 1.0
+
+# # Perform the optimization
+# result = interface.optimize_system(options=options)
+
+# x_flume = filter_amigo_model.create_vector()
+# x_flume["soln.rho"] = filter_flume.outputs["data.rho"].value
+
+# grid = build_grid(filter_problem, "rho", x_flume)
+# grid.plot(scalars="rho", cmap="coolwarm", show_edges=False)
