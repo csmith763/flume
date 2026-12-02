@@ -1,7 +1,7 @@
 import numpy as np
 import amigo as am
 from eigd import IRAM, BasicLanczos, make_operator
-
+from icecream import ic
 from flume.base_classes.analysis import Analysis
 from flume.base_classes.state import State
 
@@ -111,6 +111,7 @@ class AmigoStatic(Analysis):
         self.outputs = {}
         for amigo_name in self.output_names:
             name = self.output_names[amigo_name]
+            ic(name, amigo_name, self.state[amigo_name])
             self.outputs[name] = State(
                 value=self.state[amigo_name], desc=f"output {name}", source=self
             )
@@ -191,9 +192,11 @@ class AmigoOutput(Analysis):
         data = self.model.get_data_vector()
         for name in self.data_names:
             data[name] = self.variables[name].value
+            ic(name, data[name])
 
         for name in self.input_names:
             self.state[name] = self.variables[name].value
+            ic(name, self.state[name])
 
         self.model.compute_output(self.state, self.output_vec)
 

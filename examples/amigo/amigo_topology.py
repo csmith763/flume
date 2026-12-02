@@ -1,5 +1,5 @@
 import numpy as np
-from amigo.fem import Problem, Mesh, basis
+from amigo.fem import Problem, Mesh, basis, Space, FunctionSpace, SolutionSpace
 import amigo as am
 
 
@@ -23,7 +23,7 @@ def _density_data_space(project: bool):
     spaces = {"data": {"rho": "H1"}}
     if project:
         spaces["proj"] = {("beta", "eta"): "const"}
-    return basis.SolutionSpace(spaces)
+    return SolutionSpace(spaces)
 
 
 def _physical_density(data, project: bool):
@@ -43,9 +43,9 @@ def set_projection(model, beta: float, eta: float | None = None):
 
 def create_filter(mesh: Mesh, targets: list[str], build: bool = True, R: float = 0.01):
     # Initialize the filter spaces
-    soln_space = basis.SolutionSpace({"soln": {"rho": "H1"}})
-    geo_space = basis.SolutionSpace({"geo": {("x", "y"): "H1"}})
-    data_space = basis.SolutionSpace({"data": {"xdv": "H1"}, "consts": {"R": "const"}})
+    soln_space = SolutionSpace({"soln": {"rho": "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
+    data_space = SolutionSpace({"data": {"xdv": "H1"}, "consts": {"R": "const"}})
 
     def filter_potential(soln, data=None, geo=None):
         rho = soln["rho"].value
@@ -90,9 +90,9 @@ def create_thermal(
     mesh: Mesh, targets: list[str], lines: list[str], build: bool = True
 ):
     # Initialize the filter spaces
-    soln_space = basis.SolutionSpace({"soln": {"t": "H1"}})
-    geo_space = basis.SolutionSpace({"geo": {("x", "y"): "H1"}})
-    data_space = basis.SolutionSpace({"data": {"rho": "H1"}})
+    soln_space = SolutionSpace({"soln": {"t": "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
+    data_space = SolutionSpace({"data": {"rho": "H1"}})
 
     def thermal_potential(soln, data=None, geo=None):
         t = soln["t"].value
@@ -160,8 +160,8 @@ def create_plane_stress(
     eta: float = 0.5,
 ):
     # Initialize the filter spaces
-    soln_space = basis.SolutionSpace({"soln": {("u", "v"): "H1"}})
-    geo_space = basis.SolutionSpace({"geo": {("x", "y"): "H1"}})
+    soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
     data_space = _density_data_space(project)
 
     def plane_stress_potential(soln, data=None, geo=None):
@@ -255,6 +255,74 @@ def create_plane_stress(
     return model, problem
 
 
+def create_plane_stress_von_mises(
+    mesh: Mesh,
+    targets: list[str] = [],
+    build: bool = True,
+    project: bool = False,
+    beta: float = 1.0,
+    eta: float = 0.5,
+):
+    # Initialize the filter spaces
+    soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
+    data_space = _density_data_space(project)
+
+    def von_mises_output(soln, data=None, geo=None):
+        rho = _physical_density(data, project)
+
+        # Displacement gradients in physical space
+        ux, uy = soln["u"].grad
+        vx, vy = soln["v"].grad
+
+        # Strain components
+        exx = ux
+        eyy = vy
+        exy = uy + vx
+
+        # Material properties (hardcoded or pull from data)
+        E = 1.0
+        nu = 0.3
+        c = E / (1.0 - nu**2)  # poisson's ratio
+
+        sxx = c * (exx + nu * eyy)
+        syy = c * (eyy + nu * exx)
+        sxy = 0.5 * (1.0 - nu) * c * exy
+
+        vm = am.sqrt(sxx**2 + syy**2 - sxx * syy + 3 * sxy**2)
+
+        epsilon = 0.3
+        factor = rho / (rho + epsilon * (1.0 - rho))
+
+        outputs = {"vonMises": factor * vm}
+
+        return outputs
+
+    # Create an amigo model for each mesh
+    problem = Problem(mesh, soln_space, geo_space, data_space)
+
+    # Create the filter model
+    model = problem.create_model("von_mises")
+
+    if project:
+        model.set_data("proj.beta", beta)
+        model.set_data("proj.eta", eta)
+
+    field_map = {"shell": {"names": ["vonMises"], "function": von_mises_output}}
+
+    L2 = FunctionSpace(func_space=Space.L2, degree=0)
+    output_space = SolutionSpace({"output": {"vonMises": L2}})
+    problem.add_field_output(model, output_space, targets, field_map)
+
+    # Build the model
+    if build:
+        model.build_module()
+
+    model.initialize()
+
+    return model, problem
+
+
 def create_plane_stress_mass(
     mesh: Mesh,
     targets: list[str],
@@ -265,8 +333,8 @@ def create_plane_stress_mass(
     eta: float = 0.5,
 ):
     # Initialize the filter spaces
-    soln_space = basis.SolutionSpace({"soln": {("u", "v"): "H1"}})
-    geo_space = basis.SolutionSpace({"geo": {("x", "y"): "H1"}})
+    soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
     data_space = _density_data_space(project)
 
     def plane_stress_potential(soln, data=None, geo=None):

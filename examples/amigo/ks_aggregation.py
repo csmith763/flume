@@ -48,7 +48,7 @@ class KSAggregation(Analysis):
         # Extract the eigenvalues
         x = self.variables[self.var_name].value
 
-        ic(x)
+        ic(np.max(x))
 
         # Compute the value of the KS approximation
         ks_approx = self.compute_ks_approx(

@@ -1460,6 +1460,7 @@ class Analysis:
         for out in outs:
 
             if method == "cs":
+                dh = dh_cs
                 # Compute the complex-step contribution value for the current output
                 cs_contr = np.sum(out_derivs[out] * np.imag(outs[out]) / dh)
 
@@ -1471,6 +1472,7 @@ class Analysis:
                         f"\n    Added contribution for output {out} to cs with a contribution of {cs_contr}."
                     )
             elif method == "fd":
+                dh = dh_fd
                 # Compute the finite-difference contribution value for the current output
                 fd_contr = np.sum(out_derivs[out] * (outs[out] - outs_orig[out]) / dh)
 
