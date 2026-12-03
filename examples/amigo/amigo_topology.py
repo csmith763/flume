@@ -153,6 +153,7 @@ def create_plane_stress(
     targets: list[str],
     bc_lines: list[str],
     traction_lines: list[str],
+    traction_potential: callable,
     build: bool = True,
     project: bool = False,
     beta: float = 1.0,
@@ -190,24 +191,15 @@ def create_plane_stress(
         nu = 0.3
         c = E / (1.0 - nu**2)  # poisson's ratio
 
-        # Constitutive matrix C acting on [e11, e22, e12]
-        # W = 0.5 * eT C e
-        W = 0.5 * c * (exx**2 + eyy**2 + 2.0 * nu * exx * eyy)
-        W = W + 0.25 * c * (1.0 - nu) * exy**2
+        # Compute the linearized stress components
+        sxx = c * (exx + nu * eyy)
+        syy = c * (eyy + nu * exx)
+        sxy = 0.5 * (1.0 - nu) * c * exy
+
+        # Compute the strain energy from the linearized components
+        W = 0.5 * (sxx * exx + syy * eyy + sxy * exy)
 
         return W
-
-    def traction_potential(soln, data=None, geo=None):
-        """External Work Line integral integrand"""
-        u = soln["u"].value
-        v = soln["v"].value
-        # traction force for element
-        # W = uT t
-        tx = -1
-        ty = 0
-
-        W = u * tx + v * ty
-        return -W
 
     def plane_stress_output(soln, data=None, geo=None):
         outputs = {}
@@ -395,6 +387,7 @@ def create_plane_stress_tangent(
     targets: list[str],
     bc_lines: list[str],
     traction_lines: list[str],
+    traction_potential,
     build: bool = True,
     project: bool = False,
     beta: float = 1.0,
@@ -451,25 +444,13 @@ def create_plane_stress_tangent(
         W = 0.5 * (sxx * exx + syy * eyy + sxy * exy)
 
         # Add the contributions from the nonlinear strain expressions
-        W = W + 0.5 * (
+        W = W + (
             0.5 * sxx0 * (ux**2 + vx**2)
             + 0.5 * syy0 * (uy**2 + vy**2)
             + sxy0 * (ux * uy + vx * vy)
         )
 
         return W
-
-    def traction_potential(soln, data=None, geo=None):
-        """External Work Line integral integrand"""
-        u = soln["u"].value
-        v = soln["v"].value
-        # traction force for element
-        # W = uT t
-        tx = -1
-        ty = 0
-
-        W = u * tx + v * ty
-        return -W
 
     integrand_map = {
         "all": {"target": targets, "integrand": plane_stress_potential},
@@ -574,7 +555,7 @@ def create_plane_stress_geometric(
         # Sum up the contributions. Note that the directional derivative part gets
         # counted twice so there is no leading 1/2 term.
         W = sxxd * exx + syyd * eyy + sxyd * exy
-        W = W + 0.5 * (
+        W = W + (
             0.5 * sxxp * (ux**2 + vx**2)
             + 0.5 * syyp * (uy**2 + vy**2)
             + sxyp * (ux * uy + vx * vy)
@@ -601,7 +582,7 @@ def create_plane_stress_geometric(
     )
 
     # Create the filter model
-    model = problem.create_model("plane_stress_tangent")
+    model = problem.create_model("plane_stress_geometric")
 
     if project:
         model.set_data("proj.beta", beta)
