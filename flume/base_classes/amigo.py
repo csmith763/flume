@@ -111,7 +111,6 @@ class AmigoStatic(Analysis):
         self.outputs = {}
         for amigo_name in self.output_names:
             name = self.output_names[amigo_name]
-            ic(name, amigo_name, self.state[amigo_name])
             self.outputs[name] = State(
                 value=self.state[amigo_name], desc=f"output {name}", source=self
             )
@@ -130,6 +129,7 @@ class AmigoStatic(Analysis):
             self.residual[amigo_name] = -self.outputs[name].deriv
 
         # Store the adjoint variables in psi = self.residual
+        self.model.zero_fixed_entries(self.residual)
         self.ldl.solve(self.residual.get_vector())
 
         # Compute dr/dx^{T} * psi
@@ -192,11 +192,9 @@ class AmigoOutput(Analysis):
         data = self.model.get_data_vector()
         for name in self.data_names:
             data[name] = self.variables[name].value
-            ic(name, data[name])
 
         for name in self.input_names:
             self.state[name] = self.variables[name].value
-            ic(name, self.state[name])
 
         self.model.compute_output(self.state, self.output_vec)
 

@@ -281,7 +281,7 @@ def create_plane_stress_von_mises(
         exy = uy + vx
 
         # Material properties (hardcoded or pull from data)
-        E = 1.0
+        E = 70.0e3
         nu = 0.3
         c = E / (1.0 - nu**2)  # poisson's ratio
 
