@@ -18,9 +18,8 @@ def heaviside_projection(rho, beta, eta, tanh=am.tanh):
     return num / den
 
 
-def _density_data_space(project: bool):
+def _density_data_space(project: bool, spaces={"data": {"rho": "H1"}}):
     """Data space with the density and, optionally, the projection constants."""
-    spaces = {"data": {"rho": "H1"}}
     if project:
         spaces["proj"] = {("beta", "eta"): "const"}
     return SolutionSpace(spaces)
@@ -158,6 +157,7 @@ def create_plane_stress(
     project: bool = False,
     beta: float = 1.0,
     eta: float = 0.5,
+    nonlinear_strain: bool = False,
 ):
     # Initialize the filter spaces
     soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
@@ -174,9 +174,14 @@ def create_plane_stress(
         vx, vy = soln["v"].grad
 
         # Strain components
-        exx = ux
-        eyy = vy
-        exy = uy + vx
+        if nonlinear_strain:
+            exx = ux + 0.5 * (ux**2 + vx**2)
+            eyy = vy + 0.5 * (uy**2 + vy**2)
+            exy = uy + vx + (ux * uy + vx * vy)
+        else:
+            exx = ux
+            eyy = vy
+            exy = uy + vx
 
         penalty = rho**3 + 1e-6
 
@@ -262,6 +267,7 @@ def create_plane_stress_von_mises(
     project: bool = False,
     beta: float = 1.0,
     eta: float = 0.5,
+    nonlinear_strain: bool = False,
 ):
     # Initialize the filter spaces
     soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
@@ -276,9 +282,14 @@ def create_plane_stress_von_mises(
         vx, vy = soln["v"].grad
 
         # Strain components
-        exx = ux
-        eyy = vy
-        exy = uy + vx
+        if nonlinear_strain:
+            exx = ux + 0.5 * (ux**2 + vx**2)
+            eyy = vy + 0.5 * (uy**2 + vy**2)
+            exy = uy + vx + (ux * uy + vx * vy)
+        else:
+            exx = ux
+            eyy = vy
+            exy = uy + vx
 
         # Material properties (hardcoded or pull from data)
         E = 70.0e3
@@ -365,6 +376,232 @@ def create_plane_stress_mass(
 
     # Create the filter model
     model = problem.create_model("plane_stress_mass")
+
+    if project:
+        model.set_data("proj.beta", beta)
+        model.set_data("proj.eta", eta)
+
+    # Build the model
+    if build:
+        model.build_module()
+
+    model.initialize()
+
+    return model, problem
+
+
+def create_plane_stress_tangent(
+    mesh: Mesh,
+    targets: list[str],
+    bc_lines: list[str],
+    traction_lines: list[str],
+    build: bool = True,
+    project: bool = False,
+    beta: float = 1.0,
+    eta: float = 0.5,
+):
+    # Initialize the filter spaces
+    soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
+    spaces = {"data": {("rho", "u0", "v0"): "H1"}}
+
+    data_space = _density_data_space(project, spaces=spaces)
+
+    def plane_stress_potential(soln, data=None, geo=None):
+        """Strain energy density (integrand of TPE equation)"""
+
+        rho = _physical_density(data, project)
+
+        penalty = rho**3 + 1e-6
+
+        # Material properties (hardcoded or pull from data)
+        E = 70e3 * penalty  # + 1e-3
+        nu = 0.3
+        c = E / (1.0 - nu**2)  # poisson's ratio
+
+        # Displacement gradients in physical space
+        ux, uy = soln["u"].grad
+        vx, vy = soln["v"].grad
+
+        # Get the equilibrium values of displacement gradients
+        ux0, uy0 = data["u0"].grad
+        vx0, vy0 = data["v0"].grad
+
+        # Compute the equilibrium strain components
+        exx0 = ux0 + 0.5 * (ux0**2 + vx0**2)
+        eyy0 = vy0 + 0.5 * (uy0**2 + vy0**2)
+        exy0 = uy0 + vx0 + (ux0 * uy0 + vx0 * vy0)
+
+        # Compute the equilibrium stress components
+        sxx0 = c * (exx0 + nu * eyy0)
+        syy0 = c * (eyy0 + nu * exx0)
+        sxy0 = 0.5 * (1.0 - nu) * c * exy0
+
+        # Compute the linearized strain components
+        exx = ux + ux * ux0 + vx * vx0
+        eyy = vy + uy * uy0 + vy * vy0
+        exy = uy + vx + (ux0 * uy + ux * uy0 + vx0 * vy + vx * vy0)
+
+        # Compute the linearized stress components
+        sxx = c * (exx + nu * eyy)
+        syy = c * (eyy + nu * exx)
+        sxy = 0.5 * (1.0 - nu) * c * exy
+
+        # Compute the strain energy from the linearized components
+        W = 0.5 * (sxx * exx + syy * eyy + sxy * exy)
+
+        # Add the contributions from the nonlinear strain expressions
+        W = W + 0.5 * (
+            0.5 * sxx0 * (ux**2 + vx**2)
+            + 0.5 * syy0 * (uy**2 + vy**2)
+            + sxy0 * (ux * uy + vx * vy)
+        )
+
+        return W
+
+    def traction_potential(soln, data=None, geo=None):
+        """External Work Line integral integrand"""
+        u = soln["u"].value
+        v = soln["v"].value
+        # traction force for element
+        # W = uT t
+        tx = -1
+        ty = 0
+
+        W = u * tx + v * ty
+        return -W
+
+    integrand_map = {
+        "all": {"target": targets, "integrand": plane_stress_potential},
+        "traction": {"target": traction_lines, "integrand": traction_potential},
+    }
+
+    bc_map = {
+        "bcs": {"type": "dirichlet", "target": bc_lines, "input": ["u", "v"]},
+    }
+
+    # Create an amigo model for each mesh
+    problem = Problem(
+        mesh,
+        soln_space,
+        geo_space,
+        data_space,
+        integrand_map=integrand_map,
+        bc_map=bc_map,
+    )
+
+    # Create the filter model
+    model = problem.create_model("plane_stress_tangent")
+
+    if project:
+        model.set_data("proj.beta", beta)
+        model.set_data("proj.eta", eta)
+
+    # Build the model
+    if build:
+        model.build_module()
+
+    model.initialize()
+
+    return model, problem
+
+
+def create_plane_stress_geometric(
+    mesh: Mesh,
+    targets: list[str],
+    bc_lines: list[str],
+    build: bool = True,
+    project: bool = False,
+    beta: float = 1.0,
+    eta: float = 0.5,
+):
+    # Initialize the filter spaces
+    soln_space = SolutionSpace({"soln": {("u", "v"): "H1"}})
+    geo_space = SolutionSpace({"geo": {("x", "y"): "H1"}})
+    spaces = {"data": {("rho", "u0", "v0", "upath", "vpath"): "H1"}}
+
+    data_space = _density_data_space(project, spaces=spaces)
+
+    def plane_stress_potential(soln, data=None, geo=None):
+        """Strain energy density (integrand of TPE equation)"""
+
+        rho = _physical_density(data, project)
+
+        penalty = rho**3 + 1e-6
+
+        # Material properties (hardcoded or pull from data)
+        E = 70e3 * penalty  # + 1e-3
+        nu = 0.3
+        c = E / (1.0 - nu**2)  # poisson's ratio
+
+        # Displacement gradients in physical space
+        ux, uy = soln["u"].grad
+        vx, vy = soln["v"].grad
+
+        # Get the equilibrium values of displacements gradients
+        ux0, uy0 = data["u0"].grad
+        vx0, vy0 = data["v0"].grad
+
+        # Get the solution path displacement gradients
+        uxp, uyp = data["upath"].grad
+        vxp, vyp = data["vpath"].grad
+
+        # Compute the linearized strain components
+        exx = ux + ux * ux0 + vx * vx0
+        eyy = vy + uy * uy0 + vy * vy0
+        exy = uy + vx + (ux0 * uy + ux * uy0 + vx0 * vy + vx * vy0)
+
+        # Find the directional derivative of the linearized strain
+        exxd = uxp * ux + vxp * vx
+        eyyd = uyp * uy + vyp * vy
+        exyd = ux * uyp + uxp * uy + vx * vyp + vxp * vy
+
+        # Find the stress of the directional linearized strain
+        sxxd = c * (exxd + nu * eyyd)
+        syyd = c * (eyyd + nu * exxd)
+        sxyd = 0.5 * (1.0 - nu) * c * exyd
+
+        # Compute the derivative of the strain along the solution path
+        exxp = uxp + uxp * ux0 + vxp * vx0
+        eyyp = vyp + uyp * uy0 + vyp * vy0
+        exyp = uyp + vxp + (ux0 * uyp + uxp * uy0 + vx0 * vyp + vxp * vy0)
+
+        # Compute the derivative of the stress along the solution path
+        sxxp = c * (exxp + nu * eyyp)
+        syyp = c * (eyyp + nu * exxp)
+        sxyp = 0.5 * (1.0 - nu) * c * exyp
+
+        # Sum up the contributions. Note that the directional derivative part gets
+        # counted twice so there is no leading 1/2 term.
+        W = sxxd * exx + syyd * eyy + sxyd * exy
+        W = W + 0.5 * (
+            0.5 * sxxp * (ux**2 + vx**2)
+            + 0.5 * syyp * (uy**2 + vy**2)
+            + sxyp * (ux * uy + vx * vy)
+        )
+
+        return W
+
+    integrand_map = {
+        "all": {"target": targets, "integrand": plane_stress_potential},
+    }
+
+    bc_map = {
+        "bcs": {"type": "dirichlet", "target": bc_lines, "input": ["u", "v"]},
+    }
+
+    # Create an amigo model for each mesh
+    problem = Problem(
+        mesh,
+        soln_space,
+        geo_space,
+        data_space,
+        integrand_map=integrand_map,
+        bc_map=bc_map,
+    )
+
+    # Create the filter model
+    model = problem.create_model("plane_stress_tangent")
 
     if project:
         model.set_data("proj.beta", beta)
