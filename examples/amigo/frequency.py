@@ -1,6 +1,8 @@
 import os
+import shutil
 import numpy as np
 import pyvista as pv
+from scipy.spatial import cKDTree
 from amigo.fem import Problem, Mesh, basis, build_grid
 import amigo as am
 import argparse
@@ -8,6 +10,7 @@ from flume.interfaces.paropt_interface import FlumeParOptInterface
 from flume.base_classes.system import System
 from flume.base_classes.amigo import AmigoStatic, AmigoEigenvalue, AmigoOutput
 from ks_aggregation import KSAggregation
+from symmetry import data_dof_coordinates
 
 from amigo_topology import (
     create_filter,
@@ -15,6 +18,7 @@ from amigo_topology import (
     create_plane_stress_mass,
     heaviside_projection,
     set_projection,
+    set_simp,
     _density_data_space,
     _physical_density,
 )
@@ -61,8 +65,8 @@ def create_beam_volume_model(
     model = problem.create_model("volume")
 
     if project:
-        model.set_data("proj.beta", beta)
-        model.set_data("proj.eta", eta)
+        model.set_data("params.beta", beta)
+        model.set_data("params.eta", eta)
 
     output_names = ["volume"]
     output_map = {
@@ -85,33 +89,214 @@ def create_beam_volume_model(
 
 class BetaContinuation:
     """
-    ParOpt `update` hook that increases the projection sharpness beta during
-    the optimization: beta = min(beta0 * factor**(it // every), beta_max).
+    ParOpt `update` hook for continuation of the Heaviside projection sharpness
+    beta and, optionally, the SIMP exponent p.
 
-    The new beta is written into every model that uses the projection, so the
-    physics, the volume constraint and the plots stay consistent.
+    beta is held at beta0 until iteration `beta_start`, then multiplied by
+    `factor` at `beta_start` and every `every` iterations after, up to `beta_max`:
+
+        beta(it) = beta0                                              it <  beta_start
+                 = min(beta0 * factor**((it - beta_start)//every + 1), beta_max)  otherwise
+
+    If `simp_models` is given, p is held at p0 until iteration `p_start`, then
+    increased by `p_step` at `p_start` and every `p_every` iterations after, up
+    to `p_max`:
+
+        p(it) = p0                                                    it <  p_start
+              = min(p0 + p_step * ((it - p_start)//p_every + 1), p_max)       otherwise
+
+    The new beta is written into every model in `models` and the new p into
+    every model in `simp_models` (these must be created with simp=True), so the
+    physics, the constraints and the plots stay consistent.
+
+    If `eig_analysis` is given (an AmigoEigenvalue in buckling mode), the
+    shift-invert parameter sigma is also updated before every evaluation:
+
+        sigma = sigma_factor * (smallest positive load factor from the last solve)
+
+    Shift-invert returns the eigenvalues closest to sigma, so keeping sigma
+    below the critical load factor ensures the lowest buckling modes are found.
+
+    If `log_file` is given, one line is written to it on every call (i.e.
+    before every evaluation) with the iteration, beta, p and sigma that the
+    evaluation will use, plus lam_min, the smallest positive load factor of the
+    previous solve (the value sigma was based on). Unused quantities are
+    written as nan. The file is overwritten when the object is created, and the
+    column headers are repeated every `log_header_every` iterations.
     """
 
-    def __init__(self, models, beta0=1.0, beta_max=16.0, factor=2.0, every=10, eta=0.5):
+    def __init__(
+        self,
+        models,
+        beta0=1.0,
+        beta_max=16.0,
+        factor=2.0,
+        every=10,
+        eta=0.5,
+        beta_start=None,
+        simp_models=None,
+        p0=3.0,
+        p_max=3.0,
+        p_step=0.5,
+        p_every=10,
+        p_start=None,
+        eig_analysis=None,
+        sigma_factor=0.5,
+        log_file=None,
+        log_header_every=10,
+    ):
         self.models = models
         self.beta0 = beta0
         self.beta_max = beta_max
         self.factor = factor
         self.every = every
         self.eta = eta
+        # Default keeps the original schedule: first increase at iteration `every`
+        self.beta_start = every if beta_start is None else beta_start
         self.beta = beta0
 
+        self.simp_models = simp_models if simp_models is not None else []
+        self.p0 = p0
+        self.p_max = p_max
+        self.p_step = p_step
+        self.p_every = p_every
+        self.p_start = p_every if p_start is None else p_start
+        self.p = p0
+
+        self.eig_analysis = eig_analysis
+        self.sigma_factor = sigma_factor
+        self.lam_min = np.nan  # smallest positive load factor of the last solve
+
+        self.log_file = log_file
+        if self.log_file is not None:
+            log_dir = os.path.dirname(self.log_file)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            open(self.log_file, "w").close()
+        self.log_header_every = log_header_every
+        self._log_block = None  # iteration block of the last header written
+
+    def beta_schedule(self, it_num):
+        if it_num < self.beta_start:
+            return self.beta0
+        n = (it_num - self.beta_start) // self.every + 1
+        return min(self.beta0 * self.factor**n, self.beta_max)
+
+    def p_schedule(self, it_num):
+        if it_num < self.p_start:
+            return self.p0
+        n = (it_num - self.p_start) // self.p_every + 1
+        return min(self.p0 + self.p_step * n, self.p_max)
+
     def __call__(self, it_num):
-        beta = min(self.beta0 * self.factor ** (it_num // self.every), self.beta_max)
+        beta = self.beta_schedule(it_num)
         if beta != self.beta:
             print(f"[continuation] iter {it_num}: beta {self.beta:g} -> {beta:g}")
             self.beta = beta
             for model in self.models:
                 set_projection(model, self.beta)
 
+        if self.simp_models:
+            p = self.p_schedule(it_num)
+            if p != self.p:
+                print(f"[continuation] iter {it_num}: SIMP p {self.p:g} -> {p:g}")
+                self.p = p
+                for model in self.simp_models:
+                    set_simp(model, self.p)
+
+        self._update_sigma(it_num)
+        self._write_log(it_num)
+
+    def _write_log(self, it_num):
+        """Append the values used for the coming evaluation to the log file."""
+        if self.log_file is None:
+            return
+        p = self.p if self.simp_models else np.nan
+        sigma = (
+            self.eig_analysis.parameters["sigma"]
+            if self.eig_analysis is not None
+            else np.nan
+        )
+        with open(self.log_file, "a") as f:
+            # Header before the first row and at the start of every block of
+            # log_header_every iterations (once per block, even if the hook is
+            # called more than once in an iteration)
+            block = it_num // self.log_header_every
+            if block != self._log_block:
+                if self._log_block is not None:
+                    f.write("\n")
+                f.write(
+                    f"{'iter':>6} {'beta':>10} {'p':>8} {'sigma':>14} {'lam_min':>14}\n"
+                )
+                self._log_block = block
+            f.write(
+                f"{it_num:6d} {self.beta:10.4g} {p:8.4g} {sigma:14.6e} {self.lam_min:14.6e}\n"
+            )
+
+    def _update_sigma(self, it_num):
+        """Place sigma below the smallest positive load factor of the last solve."""
+        if self.eig_analysis is None or self.eig_analysis.lam is None:
+            return
+
+        lam = np.asarray(self.eig_analysis.lam).real
+        lam_pos = lam[lam > 0.0]
+        if lam_pos.size == 0:
+            print(f"[continuation] iter {it_num}: no positive load factors, sigma unchanged")
+            return
+
+        self.lam_min = lam_pos.min()
+        sigma_old = self.eig_analysis.parameters["sigma"]
+        sigma = self.sigma_factor * lam_pos.min()
+        self.eig_analysis.parameters["sigma"] = sigma
+        print(
+            f"[continuation] iter {it_num}: sigma {sigma_old:.4g} -> {sigma:.4g} "
+            f"(lam_min = {lam_pos.min():.4g})"
+        )
+
     def project(self, rho):
         """Numpy projection at the current beta (for plotting)."""
         return heaviside_projection(rho, self.beta, self.eta, tanh=np.tanh)
+
+
+def build_edge_lines(mesh: Mesh, domains: list[str], z_offset: float = 1e-3):
+    """
+    Build a pyvista PolyData of line segments for the given edge domains of
+    the mesh (e.g. the lines where boundary conditions are applied).
+
+    The lines are lifted slightly out of the plane (z_offset) so they draw on
+    top of the density field when viewed in the xy-plane.
+    """
+    block_ids = mesh.get_block_ids(domains)
+    if len(block_ids) == 0:
+        raise ValueError(f"No mesh blocks found for domain(s) {domains!r}")
+
+    X = np.asarray(mesh.X, dtype=float)
+    points = np.zeros((X.shape[0], 3))
+    dim = min(X.shape[1], 3)
+    points[:, :dim] = X[:, :dim]
+    points[:, 2] += z_offset
+
+    # Each edge element contributes a 2-point line between its end vertices
+    conn = np.vstack([np.asarray(mesh.get_vertex_conn(b))[:, :2] for b in block_ids])
+    lines = np.hstack([np.full((conn.shape[0], 1), 2), conn]).ravel()
+
+    # Drop the unused mesh points
+    return pv.PolyData(points, lines=lines).clean()
+
+
+def add_edge_sets(plotter, edge_sets):
+    """Draw labeled edge sets, as (label, PolyData, color) tuples, plus a legend."""
+    if not edge_sets:
+        return
+    for label, edges, color in edge_sets:
+        plotter.add_mesh(
+            edges,
+            color=color,
+            line_width=6,
+            render_lines_as_tubes=True,
+            label=label,
+        )
+    plotter.add_legend(bcolor="white", face="line", size=(0.18, 0.08))
 
 
 class DesignVisualizer:
@@ -138,6 +323,30 @@ class DesignVisualizer:
     project_fn : callable or None
         If given, applied to the filtered density before plotting (e.g. the
         Heaviside projection) so the plot shows the physical density
+    edge_sets : list of (label, PolyData, color) or None
+        Edges to overlay on the design (e.g. boundary-condition lines from
+        build_edge_lines), shown with a legend
+    clear_save_dir : bool
+        If True (default) and save_dir/vtk_dir already exist, delete their
+        contents first so the folders only hold files from the current run
+    vtk_dir : str or None
+        If given, write a legacy .vtk file (design_XXXX.vtk) to this directory at
+        each plotted iteration. The file holds, on the filter mesh:
+          point data "xdv"          design variables (full nodal field)
+          point data "rho_filtered" filtered density
+          point data "rho"          physical density (after project_fn, if any)
+          cell data  "rho_elem"     elemental density: mean of the physical
+                                    density over each element's nodes
+          point data "mode_00", ... eigenvectors (u, v, 0) sorted by eigenvalue,
+                                    if eig_analysis is given
+          field data "eigenvalues"  the matching sorted eigenvalues
+    eig_analysis : AmigoEigenvalue or None
+        Eigenvalue node whose eigenvectors are written to the .vtk files
+    eig_problem : amigo.fem.Problem or None
+        FEM problem of eig_analysis.b_model, used to locate the eigenvector
+        DOFs (required with eig_analysis)
+    n_modes : int or None
+        Number of (lowest) modes to write; None writes all of them
     """
 
     def __init__(
@@ -149,8 +358,15 @@ class DesignVisualizer:
         live=False,
         save_dir=None,
         project_fn=None,
+        edge_sets=None,
+        clear_save_dir=True,
+        vtk_dir=None,
+        eig_analysis=None,
+        eig_problem=None,
+        n_modes=None,
     ):
         self.project_fn = project_fn
+        self.edge_sets = edge_sets
         self.problem = filter_problem
         self.model = filter_model
         self.analysis = filter_analysis
@@ -160,14 +376,114 @@ class DesignVisualizer:
         self.grid = None
         self.plotter = None
 
-        if self.save_dir is not None:
-            os.makedirs(self.save_dir, exist_ok=True)
+        self.vtk_dir = vtk_dir
+        self.eig_analysis = eig_analysis
+        self.eig_problem = eig_problem
+        self.n_modes = n_modes
+        if eig_analysis is not None and eig_problem is None:
+            raise ValueError("eig_problem is required when eig_analysis is given")
+        self._xdv_map = None  # grid point -> xdv data DOF
+        self._mode_map = None  # grid point -> (u index, v index) in the eigen model
+
+        for d in {self.save_dir, self.vtk_dir} - {None}:
+            if clear_save_dir and os.path.isdir(d):
+                self._clear_dir(d)
+            os.makedirs(d, exist_ok=True)
+
+    @staticmethod
+    def _clear_dir(path):
+        """Delete everything inside `path`, keeping the directory itself."""
+        target = os.path.realpath(path)
+        protected = {
+            os.path.realpath(os.getcwd()),
+            os.path.realpath(os.path.expanduser("~")),
+            os.path.realpath(os.sep),
+        }
+        if target in protected:
+            raise ValueError(
+                f"Refusing to clear save_dir={path!r}: it resolves to {target!r}"
+            )
+
+        for entry in os.listdir(target):
+            entry_path = os.path.join(target, entry)
+            if os.path.isdir(entry_path) and not os.path.islink(entry_path):
+                shutil.rmtree(entry_path)
+            else:
+                os.remove(entry_path)
 
     def _current_rho(self):
         rho = np.asarray(self.analysis.outputs["data.rho"].value).reshape(-1)
         if self.project_fn is not None:
             rho = self.project_fn(rho)
         return rho
+
+    @staticmethod
+    def _match_points(points, coords, what):
+        """Index into coords of the point matching each grid point."""
+        dist, idx = cKDTree(np.asarray(coords)[:, :2]).query(np.asarray(points)[:, :2])
+        if dist.max() > 1e-8:
+            raise ValueError(
+                f"Could not match the {what} DOFs to the filter grid points "
+                f"(largest distance {dist.max():.3e})"
+            )
+        return idx
+
+    def _setup_vtk_maps(self):
+        """Map the xdv and eigenvector DOFs onto the filter grid points (once)."""
+        pts = self.grid.points
+        self._xdv_map = self._match_points(
+            pts, data_dof_coordinates(self.problem, "xdv"), "xdv"
+        )
+
+        if self.eig_analysis is not None:
+            model = self.eig_analysis.b_model
+            problem = self.eig_problem
+            iu = np.asarray(model.get_indices("soln.u")).reshape(-1)
+            iv = np.asarray(model.get_indices("soln.v")).reshape(-1)
+            # build_grid places one point per solution DOF, in DOF order
+            u_pts = build_grid(problem, "u", model.create_vector()).points
+            dof = self._match_points(pts, u_pts, "eigenvector")
+            self._mode_map = (iu[dof], iv[dof])
+
+    def _write_vtk(self, it_number):
+        if self._xdv_map is None:
+            self._setup_vtk_maps()
+
+        grid = self.grid.copy(deep=True)
+        grid.clear_data()
+
+        xdv = np.asarray(self.analysis.variables["data.xdv"].value).reshape(-1)
+        grid.point_data["xdv"] = xdv[self._xdv_map]
+        grid.point_data["rho_filtered"] = np.asarray(
+            self.analysis.outputs["data.rho"].value
+        ).reshape(-1)
+        rho = self._current_rho()
+        grid.point_data["rho"] = rho
+
+        # Elemental density: mean of the nodal physical density over each
+        # cell's nodes (in the grid's own cell order)
+        grid.cell_data["rho_elem"] = grid.point_data_to_cell_data(
+            pass_point_data=False
+        ).cell_data["rho"]
+
+        eig = self.eig_analysis
+        if eig is not None and eig.Q is not None:
+            lam = np.asarray(eig.lam).real
+            order = np.argsort(lam)
+            if self.n_modes is not None:
+                order = order[: self.n_modes]
+            full = np.zeros(eig.b_model.create_vector()[:].shape)
+            iu, iv = self._mode_map
+            for k, i in enumerate(order):
+                full[:] = 0.0
+                full[eig.free_indices] = np.asarray(eig.Q[:, i]).real
+                grid.point_data[f"mode_{k:02d}"] = np.column_stack(
+                    [full[iu], full[iv], np.zeros(len(iu))]
+                )
+            grid.field_data["eigenvalues"] = lam[order]
+
+        grid.field_data["iteration"] = np.array([it_number])
+        grid.save(os.path.join(self.vtk_dir, f"design_{it_number:04d}.vtk"))
 
     def _setup(self):
         x = self.model.create_vector()
@@ -182,6 +498,7 @@ class DesignVisualizer:
             clim=[0.0, 1.0],
             show_edges=False,
         )
+        add_edge_sets(self.plotter, self.edge_sets)
         self.plotter.view_xy()
         if self.live:
             # Non-blocking window that we refresh each iteration
@@ -205,6 +522,9 @@ class DesignVisualizer:
             self.plotter.screenshot(
                 os.path.join(self.save_dir, f"design_{it_number:04d}.png")
             )
+
+        if self.vtk_dir is not None:
+            self._write_vtk(it_number)
 
     def close(self):
         if self.plotter is not None:
@@ -368,6 +688,11 @@ if __name__ == "__main__":
         eta=eta,
     )
 
+    # Edges to overlay on the design plots
+    edge_sets = [("Fixed (u = v = 0)", build_edge_lines(mesh, bc_lines), "black")]
+    if traction_lines:
+        edge_sets.append(("Traction", build_edge_lines(mesh, traction_lines), "magenta"))
+
     # Construct the interface
     visualizer = None
     if args.plot_every > 0:
@@ -379,6 +704,7 @@ if __name__ == "__main__":
             live=False,
             save_dir=args.plot_dir,
             project_fn=continuation.project if project else None,
+            edge_sets=edge_sets,
         )
     interface = FlumeParOptInterface(
         flume_sys=system,
@@ -400,4 +726,8 @@ if __name__ == "__main__":
     x_flume["soln.rho"] = continuation.project(rho_final) if project else rho_final
 
     grid = build_grid(filter_problem, "rho", x_flume)
-    grid.plot(scalars="rho", cmap="coolwarm", show_edges=False)
+    plotter = pv.Plotter()
+    plotter.add_mesh(grid, scalars="rho", cmap="coolwarm", clim=[0.0, 1.0], show_edges=False)
+    add_edge_sets(plotter, edge_sets)
+    plotter.view_xy()
+    plotter.show()
