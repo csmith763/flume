@@ -1,0 +1,108 @@
+% Design domain of the compressed column, as meshed in column_mesh.py and set
+% up in buckling.py:
+%   * Lx x Ly = 1 x 2 rectangle, clamped along the bottom edge (LINE1-3)
+%   * downward traction on a patch of width Lx/15 centered on the top edge (LINE8)
+%   * solid non-design pad under the load, Lx/15 wide and a*Ly tall
+%     (a = --pad-frac, 0.05 by default) (SURFACE5)
+%   * mirror symmetry of the design about x = Lx/2
+%
+% Styling follows dissertation_work/to_overview/tikz_diagrams (domain/
+% angle_bracket_domain.tex for the domain conventions, dag/angle_bracket_dag.tex
+% for fonts): gray design region, black non-design material, red load,
+% hatched clamped edge, and dimension arrows. Geometry is drawn to scale.
+% The panel title is added by topopt_figure.py, so none is drawn here.
+%
+% \unitcm sets the drawing size in cm per model unit (1 unit = Lx). The 1.3
+% default is used when compiling this file on its own; topopt_figure.py
+% defines \unitcm before \input-ing it, so the domain is drawn at the same
+% size as the optimized topologies, and places the diagram at 1:1, keeping the
+% \footnotesize text at the figure's 8 pt label size. Annotation offsets are
+% multiplied by \s so arrows, gaps and hatching keep the same physical size
+% whatever \unitcm is.
+\documentclass[tikz, border=2pt]{standalone}
+\usepackage{amsmath, amssymb}
+\usetikzlibrary{arrows.meta, calc}
+
+\definecolor{elementgray}{HTML}{A0A0A0}
+\definecolor{loadred}{HTML}{E82B2B}
+
+\begin{document}
+\providecommand{\unitcm}{1.3}
+\pgfmathsetmacro{\s}{2/\unitcm}  % offsets below were tuned at 2 cm per unit
+\begin{tikzpicture}[
+    x=\unitcm cm, y=\unitcm cm,  % 1 unit = Lx
+    >=Stealth,
+    font=\sffamily\footnotesize,
+    dim/.style={<->, line width=0.8pt},
+    dimlabel/.style={midway, fill=white, inner sep=1.5pt},
+    ext/.style={thin, gray},
+]
+    % Geometry (column_mesh.py)
+    \def\Lx{1}
+    \def\Ly{2}
+    \def\padfrac{0.05}
+    \pgfmathsetmacro{\padw}{\Lx/15}
+    \pgfmathsetmacro{\padh}{\padfrac*\Ly}
+    \pgfmathsetmacro{\xa}{(\Lx-\padw)/2}
+    \pgfmathsetmacro{\xb}{(\Lx+\padw)/2}
+    \pgfmathsetmacro{\ypad}{\Ly-\padh}
+    \pgfmathsetmacro{\clampt}{0.09*\s}  % thickness of the hatched support
+
+    % Design domain and the solid non-design pad under the load
+    \fill[elementgray] (0,0) rectangle (\Lx,\Ly);
+    \fill[black] (\xa,\ypad) rectangle (\xb,\Ly);
+    \draw[thick] (0,0) rectangle (\Lx,\Ly);
+
+    % Symmetry plane x = Lx/2
+    \draw[black, densely dash dot, line width=0.6pt]
+        (\Lx/2,0) -- (\Lx/2,\ypad);
+
+    % Downward traction on the top patch. The arrowhead is narrower than the
+    % patch so it sits between the width dimension's extension lines.
+    \draw[loadred, thick, -{Stealth[length=3.5pt, width=2pt]}]
+        (\Lx/2,\Ly+0.32*\s) -- (\Lx/2,\Ly+0.03*\s);
+    \draw[loadred, thick] (\xa,\Ly+0.03*\s) -- (\xb,\Ly+0.03*\s);
+    \node[anchor=north west, text=loadred, inner sep=1pt]
+        at (\Lx/2+0.02*\s,\Ly+0.33*\s) {$P$};
+
+    % Width of the loaded patch, dimensioned above the domain (red, as it is
+    % the load width). The patch is too narrow at true scale to put the
+    % label between the arrows, so they point inward from outside.
+    \pgfmathsetmacro{\ywid}{\Ly+0.14*\s}
+    \draw[loadred, thin] (\xa,\Ly+0.05*\s) -- (\xa,\ywid+0.03*\s);
+    \draw[loadred, thin] (\xb,\Ly+0.05*\s) -- (\xb,\ywid+0.03*\s);
+    \draw[loadred, line width=0.6pt, -{Stealth[length=3pt]}]
+        (\xa-0.11*\s,\ywid) -- (\xa,\ywid);
+    \draw[loadred, line width=0.6pt, -{Stealth[length=3pt]}]
+        (\xb+0.11*\s,\ywid) -- (\xb,\ywid)
+        node[pos=0, right, inner sep=1.5pt, text=loadred] {$L_x/15$};
+
+    % Clamped bottom edge
+    \pgfmathtruncatemacro{\nhatch}{(\Lx+0.1*\s)/(0.05*\s)+1}  % enough lines for any \unitcm
+    \begin{scope}
+        \clip (-0.05*\s,0) rectangle (\Lx+0.05*\s,-\clampt);
+        \foreach \i in {-3,...,\nhatch} {
+            \draw[thick] (0.05*\s*\i,-\clampt-0.05*\s) -- (0.05*\s*\i+0.15*\s,0.05*\s);
+        }
+    \end{scope}
+    \draw[thick] (-0.05*\s,0) -- (\Lx+0.05*\s,0);
+    \draw[thick] (-0.05*\s,-\clampt) -- (\Lx+0.05*\s,-\clampt);
+
+    % Domain dimensions
+    \draw[dim] (0,-\clampt-0.14*\s) -- (\Lx,-\clampt-0.14*\s)
+        node[dimlabel] {$L_x$};
+    \draw[dim] (-0.14*\s,0) -- (-0.14*\s,\Ly)
+        node[dimlabel, rotate=90] {$L_y$};
+
+    % Pad height (called out to the right). The pad is too short at true
+    % scale for arrows between the extension lines, so they point inward
+    % from outside, like the load-width dimension.
+    \draw[ext] (\xb,\ypad) -- (\Lx+0.09*\s,\ypad);
+    \draw[ext] (\Lx,\Ly)   -- (\Lx+0.09*\s,\Ly);
+    \draw[line width=0.6pt, -{Stealth[length=3pt]}]
+        (\Lx+0.06*\s,\Ly+0.08*\s) -- (\Lx+0.06*\s,\Ly);
+    \draw[line width=0.6pt, -{Stealth[length=3pt]}]
+        (\Lx+0.06*\s,\ypad-0.08*\s) -- (\Lx+0.06*\s,\ypad);
+    \node[right, inner sep=2pt] at (\Lx+0.07*\s,\Ly-0.5*\padh) {$a L_y$};
+\end{tikzpicture}
+\end{document}
