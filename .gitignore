@@ -13,3 +13,14 @@ docs/_build/
 dist/*
 .vscode/
 tests/cantilever_beam*/
+tests/test_logs/
+**/_amigo_build/
+**/output/
+*.h
+*.cpp
+*.so
+*.txt
+*.mma
+*.out
+*.inp
+*.aux

@@ -12,6 +12,7 @@ from flume.base_classes.state import State
 from flume.base_classes.amigo import AmigoStatic, AmigoOutput, AmigoEigenvalue
 from ks_aggregation import KSAggregation
 from frequency import DesignVisualizer, create_beam_volume_model, BetaContinuation
+from styled_dag import draw_dag
 from symmetry import MirrorSymmetry, data_dof_coordinates, data_dofs_in_domains
 
 from amigo_topology import (
@@ -22,7 +23,6 @@ from amigo_topology import (
 )
 
 
-# FIXME: add lambda as a data/constant here
 def traction_potential(soln, data=None, geo=None):
     """External Work Line integral integrand"""
     u = soln["u"].value
@@ -46,15 +46,12 @@ def regenerate_mesh():
     pad_frac = 0.05
 
     # Structured (transfinite) quad mesh, mirror-symmetric about x = Lx/2.
-    # nx must be a multiple of 15 so the edges of the load patch fall on nodes;
-    # nx = 150 gives h = Lx/150 ~ 0.0067.
     nx = 150
     ny = int(round(nx * Ly / Lx))
     n_load = nx // 15  # elements across the load patch / pad
     n_side = (nx - n_load) // 2  # elements on each side of the patch
 
-    # Solid pad under the load: as wide as the traction patch, with a height of
-    # pad_frac * Ly rounded to a whole number of elements (at least one).
+    # Solid pad under the load: as wide as the traction patch, with a height of pad_frac * Ly rounded to a whole number of elements
     ny_pad = max(1, int(round(pad_frac * ny)))
     ny_low = ny - ny_pad
     y_pad = Ly * ny_low / ny  # bottom of the pad
@@ -69,7 +66,6 @@ def regenerate_mesh():
     geo = gmsh.model.geo
 
     # 3 x 2 block layout: columns [0, xa], [xa, xb], [xb, Lx]; rows [0, y_pad], [y_pad, Ly].
-    # The pad is the middle block of the top row.
     xs = [0.0, 0.5 * (Lx - L), 0.5 * (Lx + L), Lx]
     ys = [0.0, y_pad, Ly]
     nxs = [n_side, n_load, n_side]
@@ -227,6 +223,20 @@ parser.add_argument(
 )
 
 parser.add_argument(
+    "--evaluate",
+    metavar="VTK",
+    default=None,
+    help="Only compute the buckling load factors of the design (xdv) in this VTK file, then exit.",
+)
+
+parser.add_argument(
+    "--evaluate-p",
+    type=float,
+    default=5.0,
+    help="SIMP exponent used with --evaluate (beta is set to 8).",
+)
+
+parser.add_argument(
     "--regenerate-mesh",
     "-mesh",
     action="store_true",
@@ -273,7 +283,7 @@ volume_model, volume_problem = create_beam_volume_model(
     targets=targets,
     bc_lines=bc_lines,
     build=args.build,
-    project=project,  # TODO: come back in and add projection
+    project=project,
     beta=beta0,
     eta=eta,
 )
@@ -327,8 +337,7 @@ geometric_amigo_model, geometric_problem = create_plane_stress_geometric(
 
 # ----- FLUME OBJECT CONSTRUCTION -----
 # Mirror symmetry about x = 0.5: the design variables live on the left half
-# (including the centerline) and are mirrored to the full nodal field xdv.
-# Requires the mirror-symmetric mesh from column_mesh.py.
+# (including the centerline) and are mirrored to the full nodal field xdv
 symmetric = True  # the pad's xdv = 1 is applied through the symmetry node
 if symmetric:
     symmetry_flume = MirrorSymmetry(
@@ -396,7 +405,6 @@ tangent_flume = AmigoStatic(
     solver_type=am.SolverType.LDL,
 )
 
-# NOTE: I had to modify AmigoEigenvalue to have separate data names for A and B models, as the data may be different
 # Create the linearized buckling analysis object
 N = 6
 linearized_buckling = AmigoEigenvalue(
@@ -442,6 +450,36 @@ ks_aggregate = KSAggregation(
 # exit(0)
 
 
+# ----- EVALUATE A SAVED DESIGN -----
+# Load xdv from a VTK file written by DesignVisualizer, set the final
+# continuation values (beta = 8, p = --evaluate-p) and solve the eigenproblem.
+if args.evaluate:
+    import pyvista as pv
+    from scipy.spatial import cKDTree
+    from amigo_topology import set_projection, set_simp
+
+    grid = pv.read(args.evaluate)
+    dist, idx = cKDTree(grid.points[:, :2]).query(
+        data_dof_coordinates(filter_problem, "xdv")[:, :2]
+    )
+    assert dist.max() < 1e-8, "VTK points do not match the mesh"
+    xdv = np.asarray(grid.point_data["xdv"])[idx]
+    symmetry_flume.set_var_values({"x_half": xdv[symmetry_flume.half_nodes]})
+
+    for model in [elasticity_amigo_model, tangent_amigo_model, geometric_amigo_model]:
+        set_projection(model, 8.0)
+        set_simp(model, args.evaluate_p)
+
+    # Solve twice: the second time with sigma = 0.5 * lam_min, as in the optimization
+    for _ in range(2):
+        linearized_buckling.analyzed = False
+        linearized_buckling.analyze()
+        lam = np.sort(np.asarray(linearized_buckling.lam).real)
+        linearized_buckling.parameters["sigma"] = 0.5 * lam[lam > 0].min()
+    print("Buckling load factors:", lam)
+    print(f"lam_min = {lam[lam > 0].min():.6e}")
+    sys.exit(0)
+
 # ----- FLUME SYSTEM CONSTRUCTION -----
 # Set the information for compliance min./BLF max.
 if args.compliance_min:
@@ -463,11 +501,7 @@ system = System(
     log_prefix=f"output/{system_name}_design_history",
 )
 
-# Graph the network, styled like flume_aes_examples' oas_amigo_dag.tex. Each node
-# is a frame around an inner box: the frame (border, plus the same color at 50%
-# fill) shows the node type, green for analyses and blue for top-level analyses;
-# the inner box (border, plus the same color tinted to 25% fill) shows the block
-# type, or repeats the frame color for nodes implemented entirely in Flume.
+# Graph the network
 palette = {
     "analysis": "#8CD17D",  # Flume green
     "top_level": "#5FB7EA",  # Flume blue
@@ -483,9 +517,7 @@ amigo_blocks = {
     AmigoEigenvalue: ("Eigenvalue Block", palette["eigenvalue"]),
     AmigoOutput: ("Function Block", palette["function"]),
 }
-# Geometry: the TikZ diagram's dimensions (in pt) times 3. Graphviz draws rounded
-# corners with a fixed ~12 pt radius, which at 3x scale matches the TikZ 4 pt
-# corners; the PDF is vector, so it is simply scaled down when placed in a figure.
+# Geometry: the TikZ diagram's dimensions (in pt) times 'scale'
 scale = 3
 dag_style = {
     "graph": {
@@ -538,10 +570,8 @@ dag_style = {
         "Analysis": {"color": palette["analysis"], "frame": True, "row": 1},
         "Top-level analysis": {"color": palette["top_level"], "frame": True, "row": 1},
     },
-    "show_edge_labels": False,
-    "design_var_label": None,
-    # Rounded frame (green/blue) around an inner box (block color) for each node
-    "nested_nodes": True,
+    # Inner box: border color tinted to 25% for its fill, and its geometry
+    "inner_tint": 0.25,
     "inner_box": {
         "penwidth": 4,  # TikZ 1.2 pt
         "gap": round(3.5 * scale),  # frame inner sep
@@ -551,13 +581,10 @@ dag_style = {
         "min_height": (31 - 2 * 4) * scale,
     },
     "legend_gap": 0.75 * 12 * scale,  # space between the graph and the legend
-    "legend_columns": 0,  # each legend row on one line (keeps the graph wide and short)
 }
-system.graph_network(filename=f"output/{system_name}_dag", style=dag_style)
+draw_dag(system, dag_style, f"output/{system_name}_dag")
 
 # Set the objective as the minimum buckling load factor
-# objective_name = "aggregation.ks_approx"
-# objective_name = "compliance.outputs.compliance[0]"
 system.declare_objective(global_obj_name=objective_name, obj_scale=obj_scale)
 
 
@@ -643,127 +670,3 @@ options["mma_asymptote_contract"] = 0.7  # default is 0.7
 result = interface.optimize_system(options=options, check_gradients=False)
 if visualizer is not None:
     visualizer.close()
-
-# visualizer = DesignVisualizer(
-#     filter_problem,
-#     filter_amigo_model,
-#     filter_flume,
-#     every=2,
-#     live=False,
-#     save_dir="min_stress_designs",
-#     project_fn=None,
-# )
-
-# # Construct the interface
-# interface = FlumeParOptInterface(flume_sys=system, callback=visualizer)
-# options = interface.get_paropt_default_options(".")
-# options["algorithm"] = "mma"
-# options["mma_max_iterations"] = 50
-# options["mma_move_limit"] = 1.0
-
-# # Perform the optimization
-# result = interface.optimize_system(options=options, check_gradients=False)
-
-# x_flume = filter_amigo_model.create_vector()
-# x_flume["soln.rho"] = filter_flume.outputs["data.rho"].value
-
-# grid = build_grid(filter_problem, "rho", x_flume)
-# grid.plot(scalars="rho", cmap="coolwarm", show_edges=False)
-
-
-# NOTE: below is the original code for the derivative verification of the tangent and geometric stiffness matrices
-# # Create the plane elasticity problem
-# elasticity_amigo_model, elasticity_problem = create_plane_stress(
-#     mesh,
-#     targets,
-#     bc_lines,
-#     traction_lines,
-#     traction_potential,
-#     build=args.build,
-#     nonlinear_strain=True,
-# )
-
-# # Create the tangent stiffness matrix
-# tangent_amigo_model, tangent_problem = create_plane_stress_tangent(
-#     mesh, targets, bc_lines, traction_lines, traction_potential, build=args.build
-# )
-
-# # Greate the geometric stiffness matrix
-# geometric_amigo_model, geometric_problem = create_plane_stress_geometric(
-#     mesh, targets, bc_lines, build=args.build
-# )
-
-# data = elasticity_amigo_model.get_data_vector()
-# data["data.rho"] = 1.0
-
-# np.random.seed(0)
-
-# # The solution vector
-# u0 = elasticity_amigo_model.create_vector()
-# u0[:] = np.random.uniform(size=len(u0[:]))
-# elasticity_amigo_model.zero_fixed_entries(u0)
-
-# # Evaluate the tangent stiffness matrix from the full nonlinear model
-# kmat = elasticity_amigo_model.create_matrix()
-# elasticity_amigo_model.eval_hessian(u0, kmat)
-
-# # Evaluate the tangent stiffness matrix from the tangent stiffness matrix model
-# data = tangent_amigo_model.get_data_vector()
-# data["data.rho"] = 1.0
-# data["data.u0"] = u0["soln.u"]
-# data["data.v0"] = u0["soln.v"]
-
-# kmat0 = tangent_amigo_model.create_matrix()
-# u0_tangent = tangent_amigo_model.create_vector()
-# tangent_amigo_model.eval_hessian(u0_tangent, kmat0)
-
-# kmat = am.tocsr(kmat)
-# kmat0 = am.tocsr(kmat0)
-
-# from scipy.sparse.linalg import norm
-
-# diff = kmat - kmat0
-
-# error = norm(diff)
-# print("The error is ", error)
-# print(kmat.data[:16])
-# print(kmat0.data[:16])
-# print(kmat.data[:16] - kmat0.data[:16])
-
-# # Set a path
-# u_path = tangent_amigo_model.create_vector()
-# u_path[:] = np.random.uniform(size=len(u_path[:]))
-
-# gmat = geometric_amigo_model.create_matrix()
-
-# data = geometric_amigo_model.get_data_vector()
-# data["data.rho"] = 1.0
-# data["data.u0"] = u0["soln.u"]
-# data["data.v0"] = u0["soln.v"]
-# data["data.upath"] = u_path["soln.u"]
-# data["data.vpath"] = u_path["soln.v"]
-
-# u_geo = geometric_amigo_model.create_vector()
-# geometric_amigo_model.eval_hessian(u_geo, gmat)
-
-# dh = 1e-6
-# data = tangent_amigo_model.get_data_vector()
-# data["data.rho"] = 1.0
-# data["data.u0"] = u0["soln.u"] + dh * u_path["soln.u"]
-# data["data.v0"] = u0["soln.v"] + dh * u_path["soln.v"]
-
-# kmat1 = tangent_amigo_model.create_matrix()
-# u0_tangent = tangent_amigo_model.create_vector()
-# tangent_amigo_model.eval_hessian(u0_tangent, kmat1)
-
-# kmat1 = am.tocsr(kmat1)
-# gmat = am.tocsr(gmat)
-
-# gvals = (kmat1.data[:16] - kmat0.data[:16]) / dh
-# print(gvals)
-# print(gmat.data[:16])
-
-# diff = (gvals - gmat.data[:16]) / gmat.data[:16]
-# print(np.max(diff))
-
-# exit(0)
