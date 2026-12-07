@@ -60,8 +60,6 @@ class AmigoStatic(Analysis):
         return
 
     def _analyze(self):
-        if not self.is_linear:
-            raise NotImplementedError
 
         data = self.model.get_data_vector()
         for name in self.data_names:
@@ -146,11 +144,16 @@ class AmigoOutput(Analysis):
         model: am.Model,
         obj_name: str,
         data_names: list[str],
-        input_names: list[str],
+        input_names: list[str] | dict[str, str],
         output_names: list[str],
         sub_analyses: list = [],
         **kwargs,
     ):
+        """
+        input_names may be a list of Amigo state names (used as the Flume variable
+        names as well) or a dict mapping Amigo state names to Flume variable names,
+        e.g. {"soln.u": "data.u0"} to consume an output that another node renamed.
+        """
         self.default_parameters = {}
 
         # Perform the base class object initialization
@@ -159,7 +162,11 @@ class AmigoOutput(Analysis):
         # Store the model and output names
         self.model = model
         self.data_names = data_names
-        self.input_names = input_names
+        if isinstance(input_names, dict):
+            self.input_map = dict(input_names)
+        else:
+            self.input_map = {name: name for name in input_names}
+        self.input_names = list(self.input_map.keys())
         self.output_names = output_names
 
         self.state = self.model.create_vector()
@@ -169,9 +176,9 @@ class AmigoOutput(Analysis):
 
         # Set the state variable as the input
         self.variables = {}
-        for name in self.input_names:
+        for amigo_name, name in self.input_map.items():
             self.variables[name] = State(
-                value=self.state[name], desc="state variables", source=self
+                value=self.state[amigo_name], desc="state variables", source=self
             )
 
         data = self.model.get_data_vector()
@@ -193,8 +200,8 @@ class AmigoOutput(Analysis):
         for name in self.data_names:
             data[name] = self.variables[name].value
 
-        for name in self.input_names:
-            self.state[name] = self.variables[name].value
+        for amigo_name, name in self.input_map.items():
+            self.state[amigo_name] = self.variables[name].value
 
         self.model.compute_output(self.state, self.output_vec)
 
@@ -220,8 +227,8 @@ class AmigoOutput(Analysis):
             self.output_vec[name] = self.outputs[name].deriv
 
         self.state_deriv[:] = out_wrt_input.T @ self.output_vec[:]
-        for name in self.input_names:
-            self.variables[name].deriv += self.state_deriv[name]
+        for amigo_name, name in self.input_map.items():
+            self.variables[name].deriv += self.state_deriv[amigo_name]
 
         self.data_deriv[:] = out_wrt_data.T @ self.output_vec[:]
         for name in self.data_names:
@@ -236,7 +243,8 @@ class AmigoEigenvalue(Analysis):
         a_model: am.Model,
         b_model: am.Model,
         obj_name: str,
-        data_names: list[str],
+        a_data_names: list[str],
+        b_data_names: list[str],
         output_names: dict[str],
         sub_analyses: list = [],
         **kwargs,
@@ -254,6 +262,14 @@ class AmigoEigenvalue(Analysis):
         # Store the models and output names
         self.a_model = a_model
         self.b_model = b_model
+
+        # Store the individual data names for each model
+        self.a_data_names = a_data_names
+        self.b_data_names = b_data_names
+
+        # Create the unique set of data names
+        data_names = list(set(a_data_names + b_data_names))
+
         self.data_names = data_names
         self.output_names = output_names
 
@@ -296,12 +312,12 @@ class AmigoEigenvalue(Analysis):
     def _analyze(self):
         # Set the values into the A model
         a_data = self.a_model.get_data_vector()
-        for name in self.data_names:
+        for name in self.a_data_names:
             a_data[name] = self.variables[name].value
 
         # Set the values into the B model
         b_data = self.b_model.get_data_vector()
-        for name in self.data_names:
+        for name in self.b_data_names:
             b_data[name] = self.variables[name].value
 
         # Evaluate the mass and stiffness matrices
@@ -327,7 +343,12 @@ class AmigoEigenvalue(Analysis):
         N = self.parameters["N"]
         if self.m is None:
             self.m = max(2 * N + 1, 60)
-        self.eig_solver = IRAM(N=N, m=self.m, eig_atol=self.parameters["eig_atol"])
+        self.eig_solver = IRAM(
+            N=N,
+            m=self.m,
+            eig_atol=self.parameters["eig_atol"],
+            mode=self.parameters["mode"],
+        )
 
         lam, Q = self.eig_solver.solve(
             self.A, self.B, self.factor, self.parameters["sigma"]
@@ -380,7 +401,7 @@ class AmigoEigenvalue(Analysis):
             self.a_data_vec.get_vector(),
         )
 
-        for name in self.data_names:
+        for name in self.a_data_names:
             self.variables[name].deriv += alpha * self.a_data_vec[name]
 
         return
@@ -399,7 +420,7 @@ class AmigoEigenvalue(Analysis):
             self.b_data_vec.get_vector(),
         )
 
-        for name in self.data_names:
+        for name in self.b_data_names:
             self.variables[name].deriv += alpha * self.b_data_vec[name]
 
         return
@@ -457,7 +478,9 @@ class AmigoEigenvalue(Analysis):
         elif mode == "buckling":
             for i in range(N):
                 # Add the derivative contributions from the mass matrix
-                w = self.lam[i] * (self.lamb[i] * self.Q[:, i] + psi[:, i])
+                w = self.lam[i] * (
+                    self.lam[i] * self.lamb[i] * self.Q[:, i] + psi[:, i]
+                )
                 if i in adj_corr_data:
                     for j, xi, eta in adj_corr_data[i]:
                         w += eta * self.Q[:, j]
@@ -468,7 +491,7 @@ class AmigoEigenvalue(Analysis):
                 # Compute beta
                 beta = 0.5 * self.Q[:, i].dot(self.Qb[:, i])
 
-                w = (self.lamb[i] - beta) * self.Q[:, i] + psi[:, i]
+                w = (self.lam[i] * self.lamb[i] - beta) * self.Q[:, i] + psi[:, i]
                 if i in adj_corr_data:
                     for j, xi, eta in adj_corr_data[i]:
                         w += xi * self.Q[:, j]
